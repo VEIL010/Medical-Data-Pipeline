@@ -1,78 +1,196 @@
-# CyperCare · Medical Data Preprocessing
+# VEIL · Medical Data Pipeline
 
-의료 정보를 Blind-Match 기반 동형암호(HE) 유사도 검색에 사용할 **L2 정규화된 숫자 벡터**로 변환하는 파이프라인입니다. **Heart Disease와 Diabetes를 선택해서 실행**할 수 있으며, 두 데이터셋의 결과를 서로 다른 폴더에 저장합니다.
+> **한 줄 소개:** Heart Disease와 Diabetes 의료 데이터를 **유사도 검색에 사용할 숫자 벡터**로 변환하는 Python 전처리 저장소입니다.
+>
+> 이 저장소는 **평문 전처리**까지만 담당합니다. CKKS 암호화·암호문 유사도 연산은 별도 [`BlindMatchCore`](https://github.com/VEIL010/BlindMatchCore)에서 수행합니다.
 
-> 이 저장소는 **평문 데이터 전처리**를 담당합니다. CKKS 암호화 자체는 별도 `BlindMatchCore`에서 수행하며, 의료적으로 타당한 환자 유사성이나 진단 정확성을 보장하지 않습니다.
+## 1. 처음 보는 팀원을 위한 30초 요약
 
-## 1. 지원 데이터셋
+우리 프로젝트의 목적은 **환자가 입력한 의료정보와 비슷한 기록을 검색하되, 검색 서버에서 의료 특징 벡터를 복호화하지 않도록 하는 것**입니다.
 
-| 데이터셋 | UCI ID | 원본 크기 | 선택한 입력 컬럼 | 최종 차원 기본값 | 결과 경로 |
-| --- | ---: | ---: | ---: | --- | --- |
-| Heart Disease (Cleveland) | 45 | 303행 | 13개 | 32D | `data/processed/heart/` |
-| Diabetes 130-US Hospitals (1999–2008) | 296 | 101,766행 | 15개 | 자동 2의 거듭제곱 패딩 | `data/processed/diabetes/` |
+이 저장소는 그중 **암호화 전 준비 과정**을 담당합니다.
 
-Diabetes는 **진료 건(encounter)** 단위 데이터이므로 같은 환자가 여러 행에 등장할 수 있습니다. `encounter_id`, `patient_nbr`, `readmitted`, `target`은 벡터 특징에서 제외합니다. 이 프로젝트의 검색 목적은 *의료 정보 유사도 검색*이지 재입원 예측이 아닙니다.
-
-**Diabetes 수치형 (9개)**
-
-`age`(구간을 중간값으로 변환), `time_in_hospital`, `num_lab_procedures`, `num_procedures`, `num_medications`, `number_outpatient`, `number_emergency`, `number_inpatient`, `number_diagnoses`
-
-**Diabetes 범주형 (6개)**
-
-`admission_type_id`, `max_glu_serum`, `A1Cresult`, `insulin`, `change`, `diabetesMed`
-
-`[50-60)`처럼 10년 단위로 제공되는 나이는 55로 근사 변환합니다. 이는 정확한 나이가 아닙니다. `A1Cresult` / `max_glu_serum`의 `None`은 검사를 수행하지 않은 **유효한 범주값**으로 취급합니다. 로컬 CSV를 읽을 때는 `None`을 결측치로 자동 변환하지 않습니다. `?`와 빈 문자열은 결측으로 처리합니다.
-
-## 2. 설치
-
-```bash
-cd ~/CyperCare/preprocessing
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+```text
+UCI 의료 데이터 (Heart / Diabetes)
+            │
+            ▼
+      필요한 특징만 선택
+      결측값 처리 · 인코딩
+            │
+            ▼
+      DB / Query 분리
+            │
+            ▼
+      같은 전처리 규칙 적용
+      0 패딩 · L2 정규화
+            │
+            ▼
+    숫자 벡터 CSV / NPY 생성  ← 현재 저장소의 역할 (평문)
+            │
+            ├── plaintext_topk.csv : 비교용 정답(기준) 결과
+            │
+            ▼
+      BlindMatchCore (Go)
+      CKKS 암호화 → 암호문 유사도 계산 → 복호화·Top-K
+            │
+            ▼
+         Interface- (웹 UI)
 ```
 
-아직 가상환경이 없다면 `python3 -m venv .venv`를 먼저 실행합니다. UCI 다운로드 중 macOS SSL 인증서 문제가 발생할 때는 `python -m pip install certifi` 후 `export SSL_CERT_FILE="$(python -m certifi)"`를 사용할 수 있습니다.
+**핵심:** 전처리 결과를 서버에 그대로 보내는 것이 아니라, 신뢰된 Client에서 CKKS로 암호화한 뒤 평가 서버로 전송해야 합니다. 현재 웹의 CKKS 데모는 로컬 Python 백엔드가 Go Client를 실행하는 구조입니다.
 
-## 3. 실행
+### 저장소별 담당 역할
 
-### Heart Disease (기존 동작 유지)
+| 저장소 | 담당 업무 |
+| --- | --- |
+| **Medical-Data-Pipeline (여기)** | 공개 의료 데이터 로드, 전처리, DB·Query 벡터 생성, 평문 Top-K 기준값 생성 |
+| **BlindMatchCore** | CKKS 키 생성, 암호화 DB 등록, 암호문 유사도 계산, Client 복호화 |
+| **Medical-Search-API** | 평문 검색 및 비교용 API |
+| **Interface-** | 의료 특징 입력, 검색 방식 선택, 결과 시각화 |
+
+## 2. 지원 데이터셋
+
+| 항목 | Heart Disease | Diabetes 130-US Hospitals |
+| --- | --- | --- |
+| UCI 데이터셋 ID | **45** | **296** |
+| 원본 행 수 | **303건** | **101,766건** |
+| 검색에 사용하는 원본 특징 | **13개** | **15개** |
+| 기본 벡터 차원 | **32D** | **자동 결정** (실험에서 주로 64D) |
+| 기본 결과 폴더 | `data/processed/heart/` | `data/processed/diabetes/` |
+| ID 예시 | `H00001` | `D00001` |
+
+기본적으로 Query를 **20건** 따로 떼어 두므로, 전체 데이터로 실행했을 때 등록 DB는 Heart **283건**, Diabetes **101,746건**이 됩니다. 여기서 건수는 **행(기록) 수**이며, Diabetes는 *진료 건(encounter)* 단위라 같은 환자의 여러 진료 건이 포함될 수 있습니다.
+
+**13개/15개 입력 특징 수와 최종 32D/64D 벡터 차원은 다릅니다.** 범주형 값을 One-Hot Encoding으로 펼친 뒤, CKKS 실험에 맞춰 2의 거듭제곱 차원으로 0을 채우기 때문입니다. Diabetes의 실제 최종 차원은 매 실행 후 `metadata.json`의 `padded_dimension`을 확인하세요.
+
+### 어떤 의료정보를 사용하나요?
+
+**Heart Disease — 13개**
+- 수치형 6개: `age`, `trestbps`, `chol`, `thalach`, `oldpeak`, `ca`
+- 범주형 7개: `sex`, `cp`, `fbs`, `restecg`, `exang`, `slope`, `thal`
+- 예측 레이블인 `num`, `target`은 검색 특징에 포함하지 않습니다.
+
+**Diabetes — 15개**
+- 수치형 9개: `age`, `time_in_hospital`, `num_lab_procedures`, `num_procedures`, `num_medications`, `number_outpatient`, `number_emergency`, `number_inpatient`, `number_diagnoses`
+- 범주형 6개: `admission_type_id`, `max_glu_serum`, `A1Cresult`, `insulin`, `change`, `diabetesMed`
+- `encounter_id`, `patient_nbr`, `readmitted`, `target`은 제외합니다. **환자 식별자나 정답 레이블이 유사도 계산에 유입되지 않도록** 하는 조치입니다.
+
+**Diabetes 나이 데이터 주의:** 원본의 `age`는 정확한 나이가 아니라 `[50-60)` 같은 구간입니다. 코드는 구간의 중간값인 `55`로 변환합니다. 이 값은 **실제 환자 나이가 아닌 근사값**입니다. 또한 `A1Cresult`와 `max_glu_serum`의 문자열 `None`은 *검사를 하지 않음*을 나타내는 정상 범주입니다. 결측값 `?` 및 빈 문자열과 구분합니다.
+
+## 3. 빠르게 실행하기 (macOS / Linux)
+
+프로젝트 루트에서 실행합니다. 처음 설치하는 팀원은 다음 명령으로 시작하세요.
+
+```bash
+# 저장소를 새로 내려받는 경우
+# git clone -b feat/diabetes-preprocessing https://github.com/VEIL010/Medical-Data-Pipeline.git
+# cd Medical-Data-Pipeline
+
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install pytest
+```
+
+이미 `.venv`가 있다면 새로 만들 필요 없이 `source .venv/bin/activate`부터 실행하면 됩니다.
+
+### A. Heart Disease 전체 전처리
 
 ```bash
 python preprocess.py --dataset heart --pad-to 32 --query-count 20
 python check_vectors.py --data-dir data/processed/heart
 ```
 
-기존 `python preprocess.py --pad-to 32 --query-count 20` 명령어도 그대로 지원합니다. 기존 검증에서는 등록 데이터 283 × 32, 질의 20 × 32로 생성되었습니다.
+예상 결과: **등록 벡터 `(283, 32)`, Query 벡터 `(20, 32)`**. 기존 명령어 `python preprocess.py --pad-to 32 --query-count 20`도 그대로 지원합니다.
 
-### Diabetes 전체 데이터
+### B. Diabetes 소규모 샘플부터 실행하기 (권장)
+
+```bash
+python preprocess.py \
+  --dataset diabetes \
+  --sample-size 1024 \
+  --query-count 20 \
+  --output-dir data/processed/diabetes-sample
+
+python check_vectors.py --data-dir data/processed/diabetes-sample
+```
+
+예상 결과: **등록 1,004건 + Query 20건**. 최종 벡터 차원은 데이터에 따라 자동으로 정해집니다. `--output-dir`을 분리하여 전체 데이터의 기존 결과가 덮어써지지 않게 했습니다.
+
+### C. Diabetes 전체 전처리
 
 ```bash
 python preprocess.py --dataset diabetes --query-count 20
 python check_vectors.py --data-dir data/processed/diabetes
 ```
 
-UCI ID 296의 전체 데이터를 다운로드해, 20개 질의를 분리한 뒤 나머지를 등록 DB로 사용합니다. 범주형 One-Hot Encoding 결과 차원이 32를 넘을 수 있으므로 **Diabetes에서는 `--pad-to 32`를 사용하지 마세요.** 기본적으로 인코딩 이후 차원을 계산하고 자동으로 가장 가까운 2의 거듭제곱 길이로 0을 채웁니다. 정확한 최종 차원은 출력의 `final dimension` 및 `metadata.json`에서 확인합니다.
+원본 101,766개 행을 모두 사용하는 경우 **등록 101,746건 + Query 20건**입니다. 실제 최종 차원은 실행 로그와 `data/processed/diabetes/metadata.json`에서 확인하세요.
 
-### 빠른 개발용 Diabetes 샘플 (권장 최초 실행)
+**주의:** Diabetes는 원-핫 인코딩으로 차원이 늘어나므로 `--pad-to 32`를 강제로 주면 오류가 날 수 있습니다. 기본값(자동 패딩)을 사용하는 것을 권장합니다.
 
-```bash
-python preprocess.py --dataset diabetes --sample-size 1024 --query-count 20
-python check_vectors.py --data-dir data/processed/diabetes
+인터넷에서 UCI 데이터를 다운로드하기 어려운 경우, 원본 CSV를 준비하여 `--csv /path/to/diabetic_data.csv`를 추가할 수 있습니다.
+
+## 4. 전처리 내부에서 하는 일
+
+1. **데이터 읽기:** `--dataset`에 따라 UCI 다운로드 또는 로컬 CSV를 읽습니다.
+2. **특징 선택:** 검색에 사용할 의료 특징만 남기고, 식별자·정답 레이블을 제외합니다.
+3. **DB / Query 분리:** 기본 난수 시드 `42`로 Query 20건을 먼저 분리하고 나머지를 DB로 사용합니다.
+4. **DB에만 전처리기 학습(fit):** 수치형은 중앙값으로 결측 대체 후 표준화(`StandardScaler`), 범주형은 `OneHotEncoder(handle_unknown="ignore")`를 적용합니다.
+5. **Query 변환(transform):** **DB에서 학습한 동일한 전처리기**를 사용합니다. Query 데이터를 다시 학습하지 않아 데이터 누출을 방지합니다.
+6. **차원 패딩:** Heart는 기본 32D, Diabetes는 인코딩 결과에 따라 다음 2의 거듭제곱으로 0을 채웁니다. 0 패딩은 새로운 의료정보를 추가하지 않습니다.
+7. **L2 정규화:** 각 벡터의 길이를 1로 맞춥니다. 따라서 두 벡터의 **코사인 유사도는 내적 `q · r`**로 계산할 수 있습니다.
+8. **평문 기준 결과:** 각 Query의 Top-K 기록 ID와 유사도 점수를 `plaintext_topk.csv`에 저장합니다. 이후 CKKS 결과의 오차·순위 일치 여부를 검증하는 기준입니다.
+
+### 주요 옵션
+
+| 옵션 | 기본값 | 의미 |
+| --- | --- | --- |
+| `--dataset` | `heart` | `heart` 또는 `diabetes` |
+| `--query-count` | `20` | DB에서 분리해 둘 검색 질의 건수 |
+| `--sample-size` | `0` | `0`은 전체 데이터, 양수는 해당 건수만 샘플링 |
+| `--pad-to` | Heart `32`, Diabetes 자동 | 벡터 최종 차원 (`0`이면 자동, 직접 지정할 땐 2의 거듭제곱) |
+| `--top-k` | `5` | 평문 기준 결과에서 보관할 상위 기록 수 |
+| `--seed` | `42` | 샘플링·DB/Query 분리의 난수 시드 |
+| `--output-dir` | `data/processed/<dataset>/` | 생성 결과를 저장할 폴더 |
+| `--csv` | 없음 | UCI 다운로드 대신 읽을 로컬 CSV |
+
+## 5. 생성되는 파일과 쓰임새
+
+```text
+data/processed/
+├── heart/
+│   ├── database_vectors.csv
+│   ├── query_vectors.csv
+│   ├── database_ids.csv
+│   ├── query_ids.csv
+│   ├── database.npy
+│   ├── queries.npy
+│   ├── plaintext_topk.csv
+│   ├── preprocessor.joblib
+│   └── metadata.json
+├── diabetes/
+│   └── (위와 같은 파일 이름)
+└── diabetes-sample/
+    └── (샘플 실행 시 같은 파일 이름)
 ```
 
-`sample-size 1024`이면 20개 질의와 1004개 등록 데이터로 나뉩니다. **같은 결과 경로에 다시 실행하면 기존 생성 결과를 덮어씁니다.** 샘플과 전체 데이터를 별도로 보관하려면 `--output-dir data/processed/diabetes-sample` 등으로 지정합니다.
+| 파일 | 팀원이 알아둘 내용 |
+| --- | --- |
+| `database_vectors.csv` | **등록 DB용 평문 벡터**; 헤더 없이 한 줄에 기록 1개 |
+| `query_vectors.csv` | **검색용 평문 Query 벡터**; 헤더 없이 한 줄에 Query 1개 |
+| `database_ids.csv`, `query_ids.csv` | 생성된 기록/질의 ID 매핑 (`H00001`·`D00001` / `Q00001` 등). 원본 환자 식별자가 아님 |
+| `database.npy`, `queries.npy` | Python 분석·실험을 위한 NumPy `float64` 행렬 |
+| `plaintext_topk.csv` | `query_id`, `rank`, `record_id`, `cosine_similarity` 형식의 **평문 비교 기준값** |
+| `preprocessor.joblib` | DB로 학습한 인코더·스케일러; **새 Query에도 반드시 재사용** |
+| `metadata.json` | 데이터셋 이름, UCI ID, 등록 건수, 인코딩·패딩 차원, 사용 특징, 시드 등 |
 
-### 로컬 CSV로 실행 (오프라인)
+**주의:** 같은 폴더를 대상으로 재실행하면 결과 파일을 덮어씁니다. 다른 실험은 `--output-dir`로 구분하세요.
 
-```bash
-python preprocess.py --dataset diabetes --csv /path/to/diabetic_data.csv --query-count 20
-```
+## 6. 새로운 의료정보를 Query로 변환하려면?
 
-CSV에 15개 필수 특징 컬럼이 있어야 합니다. 추가 컬럼(환자 ID, 결과 레이블 등)은 벡터에 사용되지 않습니다.
+기존 DB와 **똑같은 전처리 규칙**을 적용해야 유사도 점수가 의미가 있습니다. 이때 `preprocess.py`를 다시 실행하지 말고 `transform_query.py`를 사용합니다.
 
-## 4. 새로운 질의(Query) 변환
-
-**Heart Disease**:
+**Heart 예제**
 
 ```bash
 python transform_query.py \
@@ -80,56 +198,62 @@ python transform_query.py \
   --data-dir data/processed/heart
 ```
 
-**Diabetes**:
+**Diabetes 샘플 예제**
 
 ```bash
 python transform_query.py \
   --csv sample_queries/diabetes_query_example.csv \
-  --data-dir data/processed/diabetes
+  --data-dir data/processed/diabetes-sample
 ```
 
-데이터셋 정보는 각 결과 폴더의 `metadata.json`에서 자동으로 확인합니다. 별도로 저장된 `preprocessor.joblib`을 사용해 DB와 같은 변환 규칙을 적용하며, **팀이 직접 만든 신뢰할 수 있는 joblib 파일만 로드**해야 합니다.
+결과는 해당 폴더의 `new_query_vectors.csv`에 저장됩니다. `--out` 옵션으로 다른 출력 경로를 지정할 수도 있습니다.
 
-## 5. 내부 처리 순서
+`transform_query.py`는 `metadata.json`을 읽어 데이터셋을 판별하고, 저장된 `preprocessor.joblib`을 **다시 fit하지 않고 transform만** 합니다. 출처가 확인되지 않은 `joblib` 파일은 로드하지 마세요.
 
-1. 선택한 UCI 데이터 다운로드 또는 로컬 CSV 읽기
-2. 의료 특징 컬럼만 선택, 식별자/레이블 제거
-3. 난수 시드 `42`로 Query와 DB 분리 (기본 20개 Query)
-4. **DB에만 fit**: 수치형 중앙값 대체 + `StandardScaler`; 범주형 `OneHotEncoder(handle_unknown="ignore")`
-5. Query에는 DB가 학습한 전처리기로 `transform`만 적용
-6. 0 패딩 (`heart` 32D, `diabetes` 자동 2의 거듭제곱 길이)
-7. L2 정규화 후 `cosine(q, r) = q · r`로 평문 Top-K 기준값 생성
-
-## 6. 생성 파일
-
-두 데이터셋 모두 동일한 이름의 파일을 각자의 폴더에 생성합니다.
-
-| 파일 | 내용 |
-| --- | --- |
-| `database.npy`, `queries.npy` | `float64` 벡터 행렬 |
-| `database_vectors.csv`, `query_vectors.csv` | 헤더 없는 벡터 CSV |
-| `database_ids.csv`, `query_ids.csv` | 등록 기록/질의 ID |
-| `plaintext_topk.csv` | 평문 코사인 Top-K 기준값 |
-| `preprocessor.joblib` | DB에서 fit한 전처리기 |
-| `metadata.json` | 데이터셋 종류, 특징, 변환 차원, 레코드 수 등 |
-
-출력은 **환자 정보에 대한 평문 파생 데이터**이므로 `data/processed/`는 Git에 커밋하지 않습니다. 저장소 `.gitignore`에서 제외되어 있습니다.
-
-## 7. 검증
+## 7. 테스트 및 정상 동작 확인
 
 ```bash
-python -m pip install pytest
 python -m pytest -q
+python -m py_compile preprocess.py check_vectors.py transform_query.py
 ```
 
-`tests/test_diabetes_pipeline.py`는 UCI 다운로드 없이 생성한 합성 Diabetes·Heart 데이터로 범주형 처리, 나이 구간 변환, 식별자·레이블 배제, L2 정규화, 벡터 차원, Query 재변환을 검증합니다. 기존 Heart 테스트도 그대로 실행합니다.
+`tests/test_diabetes_pipeline.py`에는 네 가지 자동 테스트가 있으며, 공개 데이터 다운로드 없이 **합성 입력**으로 다음 항목을 점검합니다.
 
-## 8. BlindMatchCore 연동 시 주의사항
+- Diabetes의 연령 구간 변환과 결측값 처리
+- 환자/진료 식별자 및 결과 레이블 배제
+- DB·Query 분리, 패딩, L2 정규화, 평문 Top-K 생성
+- 새 Query에 기존 전처리기 적용, 기존 Heart 동작 유지
 
-기존 `BlindMatchCore/cmd/heart-match`는 32차원 Heart Disease 벡터를 대상으로 작성된 프로토타입입니다. **Diabetes가 64D 이상으로 생성됐다면 그대로 사용할 수 없습니다.** Core의 슬롯 배치와 확장·회전량·DB 배치 크기·결과 압축 규칙을 데이터 차원에 맞춰 일반화한 뒤, 별도로 평문 대비 CKKS 결과를 검증해야 합니다.
+2026-12-03 로컬 실행에서 해당 테스트 **4개 통과**를 확인했습니다. 표시된 pandas `FutureWarning` 2건은 현재 테스트 실패가 아니라 향후 버전 호환성 경고입니다.
 
-## References
+실제 생성 파일 자체는 `check_vectors.py --data-dir ...`로 벡터 차원·유한값·L2 노름·첫 Query Top-K를 확인합니다.
+
+## 8. BlindMatchCore와 연결할 때 주의할 점
+
+**전처리 성공 ≠ Client/Server 암호화 검색 완료**입니다. 데이터 크기와 실행 방식에 따라 지원 범위가 다릅니다.
+
+| 실험 | 현재 범위 |
+| --- | --- |
+| Heart Disease 283건 / 32D | CKKS Client/Server 및 웹 검색 연결 확인 |
+| Diabetes 샘플 1,004건 / 64D | CKKS Client/Server 샘플 검색 확인 |
+| Diabetes 전체 101,746건 / 64D | `BlindMatchCore` 단일 프로세스 실험에서 검색 수행 |
+| Diabetes 전체 Client/Server 검색 | **아직 미구현**. 현재 네트워크 MVP는 세션당 최대 8,192건 |
+
+`BlindMatchCore/cmd/diabetes-full`은 `database_vectors.csv`, `query_vectors.csv`, `database_ids.csv`를 직접 읽을 수 있습니다. 반면 `ckks-client setup`은 별도 실험 폴더의 `database.csv`, `ids.txt`, 그리고 검색 시 `query.csv` 형식을 요구합니다. **파이프라인 출력 폴더를 `ckks-client`의 `-data-dir`로 그대로 넘기면 파일명 구조가 맞지 않습니다.** 코어 저장소의 가이드에 따라 데이터를 준비하세요.
+
+실험 결과를 비교할 때는 **동일한 DB, 동일한 Query, 동일한 전처리기, 동일한 Top-K**인지 먼저 확인해야 합니다. 데이터셋이나 샘플이 다르면 평문/CKKS 정확도 비교로 해석할 수 없습니다.
+
+## 9. 팀 작업·보안 주의사항
+
+- **GitHub에는 소스 코드·설정 예제·테스트만 업로드합니다.** `data/raw/`, `data/processed/`, `*.joblib`, 개인키(`secret.key`)는 업로드하지 않습니다.
+- 원본 행 데이터뿐 아니라 전처리된 벡터도 **평문 의료정보에서 파생된 데이터**이므로 안전하게 다뤄야 합니다.
+- CKKS 비밀키는 이 저장소가 아니라 **신뢰된 Client**에 보관합니다. 평가 서버에 전송하지 않습니다.
+- 현재 코드는 **연구 및 학습용**입니다. 접근 통제·TLS·키 관리 등의 운영 보안을 갖춘 실제 의료서비스가 아닙니다.
+- 코사인 유사도는 **수학적 특징 유사성**일 뿐, 질병 진단이나 의료적 유사성의 타당성을 입증하지 않습니다.
+
+## 참고 자료
 
 - [UCI Heart Disease (ID 45)](https://archive.ics.uci.edu/dataset/45/heart+disease)
 - [UCI Diabetes 130-US Hospitals (ID 296)](https://archive.ics.uci.edu/dataset/296/diabetes+130-us+hospitals+for+years+1999-2008)
-- [Blind-Match official repository](https://github.com/hm-choi/blind-match)
+- [VEIL · BlindMatchCore](https://github.com/VEIL010/BlindMatchCore)
+- [VEIL · Interface-](https://github.com/VEIL010/Interface-)
