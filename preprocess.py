@@ -97,6 +97,25 @@ def _diabetes_age_midpoint(series: pd.Series) -> pd.Series:
             return float("nan")
     return series.map(parse).astype("float64")
 
+NONE_IS_CATEGORY = {"max_glu_serum", "A1Cresult"}
+
+def _canonical_category(value: object) -> str:
+    """Spell each category the same way however it was loaded (issue #2).
+
+    The UCI download gives numbers such as 3.0 (with NaN for missing), while a query CSV
+    gives "3"; both must become "3" or the one-hot encoder sees an unknown category and
+    silently outputs all zeros.
+    """
+    if pd.isna(value):
+        return "__MISSING__"
+    text = str(value).strip()
+    if text in ("", "?") or text.lower() == "nan":
+        return "__MISSING__"
+    try:
+        number = float(text)
+    except ValueError:
+        return text
+    return str(int(number)) if number.is_integer() else text
 
 def prepare_columns(raw: pd.DataFrame, dataset: str = "heart") -> pd.DataFrame:
     """Select permitted features and make missing/type handling consistent."""
@@ -118,7 +137,12 @@ def prepare_columns(raw: pd.DataFrame, dataset: str = "heart") -> pd.DataFrame:
         else:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
     for column in spec["categorical"]:
-        frame[column] = frame[column].astype("string").fillna("__MISSING__").astype(str)
+        frame[column] = frame[column].map(_canonical_category)
+        if dataset == "diabetes" and column in NONE_IS_CATEGORY:
+            # In the released diabetes data "None" means "test not taken". The UCI download
+            # turns that word into a missing value, while a CSV keeps it as text, so map both
+            # to the same "None" category.
+            frame[column] = frame[column].replace("__MISSING__", "None")
     return frame
 
 
